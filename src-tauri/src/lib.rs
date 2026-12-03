@@ -1,6 +1,8 @@
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{Emitter, Manager};
 
 const DATA_FILE_NAME: &str = "quill-data.json";
@@ -94,6 +96,119 @@ fn save_store_data(app: tauri::AppHandle, content: String) -> Result<String, Str
     Ok(data_path.to_string_lossy().to_string())
 }
 
+/// 保存拖拽无路径或剪贴板粘贴的图片/视频到应用数据目录的 media 子目录
+#[tauri::command]
+fn save_pasted_media(
+    app: tauri::AppHandle,
+    filename: String,
+    bytes: Vec<u8>,
+) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Err("媒体文件内容为空".to_string());
+    }
+    let dir = resolve_data_dir(&app)?.join("media");
+    fs::create_dir_all(&dir).map_err(|e| format!("无法创建媒体目录: {}", e))?;
+
+    // 清洗文件名，保留扩展名并加时间戳防重名
+    let safe_name: String = filename
+        .chars()
+        .map(|c| match c {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            _ => c,
+        })
+        .collect();
+    let final_base = if safe_name.trim().is_empty() {
+        "media.png".to_string()
+    } else {
+        safe_name
+    };
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let target_path = dir.join(format!("{}_{}", ts, final_base));
+
+    let mut file =
+        fs::File::create(&target_path).map_err(|e| format!("创建媒体文件失败: {}", e))?;
+    file.write_all(&bytes)
+        .map_err(|e| format!("写入媒体文件失败: {}", e))?;
+    file.sync_all()
+        .map_err(|e| format!("刷盘媒体文件失败: {}", e))?;
+
+    Ok(target_path.to_string_lossy().to_string())
+}
+
+/// 在系统文件管理器中定位并选中指定文件
+#[tauri::command]
+fn reveal_in_folder(path: String) -> Result<(), String> {
+    let p = Path::new(&path);
+    if !p.exists() {
+        return Err(format!("文件不存在或已被移动: {}", path));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer")
+            .args(["/select,", &path])
+            .spawn()
+            .map_err(|e| format!("打开资源管理器失败: {}", e))?;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .args(["-R", &path])
+            .spawn()
+            .map_err(|e| format!("打开 Finder 失败: {}", e))?;
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let parent = p.parent().unwrap_or(p);
+        Command::new("xdg-open")
+            .arg(parent)
+            .spawn()
+            .map_err(|e| format!("打开文件管理器失败: {}", e))?;
+    }
+
+    Ok(())
+}
+
+/// 使用系统默认应用打开图片或视频
+#[tauri::command]
+fn open_media_external(path: String) -> Result<(), String> {
+    let p = Path::new(&path);
+    if !p.exists() {
+        return Err(format!("文件不存在或已被移动: {}", path));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "", &path])
+            .spawn()
+            .map_err(|e| format!("打开文件失败: {}", e))?;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| format!("打开文件失败: {}", e))?;
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| format!("打开文件失败: {}", e))?;
+    }
+
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -108,7 +223,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_data_file_path,
             load_store_data,
-            save_store_data
+            save_store_data,
+            save_pasted_media,
+            reveal_in_folder,
+            open_media_external
         ])
         .setup(|app| {
             if cfg!(debug_assertions) {

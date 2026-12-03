@@ -1,5 +1,11 @@
 <template>
-  <div class="content-panel">
+  <div
+    class="content-panel"
+    @dragenter="onPanelDragEnter"
+    @dragleave="onPanelDragLeave"
+    @dragover="onPanelDragOver"
+    @drop="onPanelDrop"
+  >
     <!-- Header toolbar -->
     <div class="content-header">
       <div class="content-header-left">
@@ -52,6 +58,22 @@
           </select>
         </div>
         <template v-if="currentFile.type !== 'markdown' && currentFile.type !== 'code' && (!isPwdFile || isGlobalUnlocked())">
+          <div class="view-switch" title="切换列表或画廊视图">
+            <button
+              type="button"
+              :class="{ active: currentViewMode === 'list' }"
+              @click="switchViewMode('list')"
+            >
+              列表
+            </button>
+            <button
+              type="button"
+              :class="{ active: currentViewMode === 'gallery' }"
+              @click="switchViewMode('gallery')"
+            >
+              画廊
+            </button>
+          </div>
           <button class="action-btn" @click="handleAddBlock" title="新建内容块">
             <svg width="15" height="15" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4"/>
@@ -117,15 +139,161 @@
         </div>
       </template>
 
-      <!-- Text file with blocks -->
+      <!-- Text file with blocks (列表模式 / 画廊模式) -->
       <template v-else>
         <div class="content-layout">
-          <div class="blocks-container">
+          <!-- 画廊视图：多图/视频提示词一页铺开，提示词默认收起 -->
+          <div v-if="currentViewMode === 'gallery'" class="gallery-grid">
+            <article
+              v-for="block in visibleBlocks"
+              :key="block.id"
+              class="gallery-card"
+              :class="{ 'drop-target': dragOverBlockId === block.id }"
+              @dragover.prevent="onBlockDragOver(block.id, $event)"
+              @dragleave="onBlockDragLeave(block.id)"
+              @drop.prevent.stop="onBlockDrop(block.id, $event)"
+            >
+              <!-- 媒体封面 -->
+              <div
+                v-if="block.media && block.media.length"
+                class="g-stage"
+                @click="openMediaLightbox(block.id, getActiveMediaIdx(block.id))"
+              >
+                <video
+                  v-if="getActiveMedia(block).type === 'video'"
+                  :src="resolveMediaSrc(getActiveMedia(block))"
+                  muted
+                  loop
+                  playsinline
+                  @mouseenter="$event.target.play?.()"
+                  @mouseleave="$event.target.pause?.()"
+                ></video>
+                <img
+                  v-else
+                  :src="resolveMediaSrc(getActiveMedia(block))"
+                  :alt="getActiveMedia(block).name"
+                />
+                <div class="g-badges">
+                  <span class="g-pill" :class="{ video: getActiveMedia(block).type === 'video' }">
+                    {{ getActiveMedia(block).type === 'video' ? '▶ 视频' : '图片' }}
+                  </span>
+                  <span v-if="block.media.length > 1" class="g-pill">
+                    {{ getActiveMediaIdx(block.id) + 1 }}/{{ block.media.length }}
+                  </span>
+                </div>
+                <div v-if="block.media.length > 1" class="g-sub-dots" @click.stop>
+                  <button
+                    v-for="(sub, idx) in block.media"
+                    :key="sub.id"
+                    type="button"
+                    class="g-sub-thumb"
+                    :class="{ active: idx === getActiveMediaIdx(block.id) }"
+                    :title="sub.name"
+                    @click="setActiveMediaIdx(block.id, idx)"
+                  >
+                    <video v-if="sub.type === 'video'" :src="resolveMediaSrc(sub)" muted></video>
+                    <img v-else :src="resolveMediaSrc(sub)" :alt="sub.name" />
+                  </button>
+                </div>
+              </div>
+              <div
+                v-else
+                class="g-stage empty-media"
+                @click="handlePickMediaForBlock(block.id)"
+              >
+                <span>纯文本提示词</span>
+                <span class="g-empty-sub">拖入图片/视频 或点击添加</span>
+              </div>
+
+              <!-- 卡片标题 + 仅复制纯提示词 -->
+              <div class="g-head">
+                <template v-if="renamingBlockId === block.id">
+                  <input
+                    class="block-title-input"
+                    v-model="block.title"
+                    @blur="finishBlockRename(block, $event)"
+                    @keydown.enter="$event.target.blur()"
+                    @keydown.escape="renamingBlockId = null"
+                    @click.stop
+                    ref="blockRenameRef"
+                    autofocus
+                    spellcheck="false"
+                  />
+                </template>
+                <div
+                  v-else
+                  class="g-title"
+                  :title="block.title"
+                  @dblclick.stop="startBlockRename(block)"
+                >
+                  <span v-if="block.starred" class="block-star">★</span>
+                  <span v-html="hlText(block.title)"></span>
+                </div>
+                <div class="block-actions">
+                  <button class="block-copy-btn" @click.stop="copyBlock(block)" title="仅复制纯提示词文本">
+                    复制
+                  </button>
+                  <button class="block-btn" @click.stop="openBlockMenu($event, block)" title="更多操作">
+                    <svg width="15" height="15" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M12 5v.01M12 12v.01M12 19v.01"/>
+                    </svg>
+                  </button>
+                </div>
+              </div>
+
+              <!-- 提示词收起/展开抽屉 -->
+              <div class="g-drawer">
+                <div class="g-drawer-bar" @click="toggleBlock(block)">
+                  <span class="g-drawer-snippet">
+                    {{ block.collapsed ? (getBlockTextPreview(block) || '点击展开编辑提示词...') : '收起提示词' }}
+                  </span>
+                  <span class="g-drawer-toggle">{{ block.collapsed ? '展开' : '收起' }}</span>
+                </div>
+                <div v-show="!block.collapsed" class="g-drawer-editor">
+                  <textarea
+                    v-if="block.items && block.items[0]"
+                    class="g-textarea"
+                    v-model="block.items[0].text"
+                    placeholder="输入或 Ctrl+V 粘贴提示词 / 截图..."
+                    spellcheck="false"
+                    @input="handleInput(block, $event)"
+                    @paste="handleMediaPaste(block.id, $event)"
+                  ></textarea>
+                  <div class="g-drawer-meta">
+                    <button type="button" class="g-link-btn" @click="handlePickMediaForBlock(block.id)">+ 添加媒体</button>
+                    <button
+                      v-if="block.media && block.media.length"
+                      type="button"
+                      class="g-link-btn"
+                      @click="copyMediaPath(getActiveMedia(block))"
+                    >
+                      复制地址
+                    </button>
+                    <button
+                      v-if="block.media && block.media.length"
+                      type="button"
+                      class="g-link-btn"
+                      @click="openMediaLightbox(block.id, getActiveMediaIdx(block.id))"
+                    >
+                      查看大图 ↗
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </article>
+          </div>
+
+          <!-- 列表视图：1:1 保持原有极速体验，有媒体时轻量呈现 -->
+          <div v-else class="blocks-container">
             <div
               v-for="block in visibleBlocks"
               :key="block.id"
               class="content-block"
+              :class="{ 'drop-target': dragOverBlockId === block.id }"
               :data-block-id="block.id"
+              @dragover.prevent="onBlockDragOver(block.id, $event)"
+              @dragleave="onBlockDragLeave(block.id)"
+              @drop.prevent.stop="onBlockDrop(block.id, $event)"
             >
               <!-- Block header -->
               <div class="block-header" @click="toggleBlock(block)">
@@ -152,6 +320,18 @@
                   <div class="block-title">
                     <span v-if="block.starred" class="block-star">★</span>
                     <span v-html="hlText(block.title)"></span>
+                    <span
+                      v-if="block.collapsed && block.media && block.media.length"
+                      class="inline-mini-media"
+                      @click.stop="openMediaLightbox(block.id, 0)"
+                      title="点击预览图片/视频"
+                    >
+                      <template v-for="m in block.media.slice(0, 3)" :key="m.id">
+                        <video v-if="m.type === 'video'" class="inline-mini-thumb" :src="resolveMediaSrc(m)" muted></video>
+                        <img v-else class="inline-mini-thumb" :src="resolveMediaSrc(m)" :alt="m.name" />
+                      </template>
+                      <span class="inline-mini-count">{{ block.media.length }}</span>
+                    </span>
                     <button class="block-inline-edit-btn" @click.stop="startBlockRename(block)" title="重命名">
                       <svg width="12" height="12" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z"/>
@@ -161,7 +341,10 @@
                 </template>
 
                 <div class="block-actions">
-                  <button class="block-copy-btn" @click.stop="copyBlock(block)" title="复制此内容块">
+                  <button class="block-media-add-btn" @click.stop="handlePickMediaForBlock(block.id)" title="添加图片或视频">
+                    + 媒体
+                  </button>
+                  <button class="block-copy-btn" @click.stop="copyBlock(block)" title="仅复制纯提示词文本">
                     复制
                   </button>
                   <button class="block-btn" @click.stop="openBlockMenu($event, block)" title="更多操作">
@@ -174,7 +357,46 @@
 
               <!-- Block content -->
               <transition name="block-expand">
-                <div class="block-content" v-show="!block.collapsed">
+                <div class="block-content" v-show="isBlockExpanded(block)">
+                  <!-- 展开态的横向媒体缩略图条 -->
+                  <div v-if="block.media && block.media.length" class="block-media-row">
+                    <div
+                      v-for="(m, idx) in block.media"
+                      :key="m.id"
+                      class="media-thumb-tile"
+                      :title="m.path || m.name"
+                      @click="openMediaLightbox(block.id, idx)"
+                    >
+                      <video
+                        v-if="m.type === 'video'"
+                        :src="resolveMediaSrc(m)"
+                        muted
+                        loop
+                        playsinline
+                        @mouseenter="$event.target.play?.()"
+                        @mouseleave="$event.target.pause?.()"
+                      ></video>
+                      <img v-else :src="resolveMediaSrc(m)" :alt="m.name" />
+                      <span class="tile-badge">{{ m.type === 'video' ? '▶ 视频' : '图片' }}</span>
+                      <button
+                        type="button"
+                        class="tile-path-btn"
+                        title="复制本地文件地址"
+                        @click.stop="copyMediaPath(m)"
+                      >
+                        地址
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      class="add-media-inline"
+                      @click="handlePickMediaForBlock(block.id)"
+                    >
+                      <span>＋</span>
+                      <span>添加媒体</span>
+                    </button>
+                  </div>
+
                   <template v-for="item in block.items" :key="item.id">
                     <!-- Text type -->
                     <div class="block-text-wrap">
@@ -195,6 +417,7 @@
                         @compositionstart="isComposing = true"
                         @compositionend="onCompositionEnd(block, $event)"
                         @input="handleInput(block, $event)"
+                        @paste="handleMediaPaste(block.id, $event)"
                         @keydown.esc="$event.target.blur()"
                         ref="blockTextareaRef"
                         spellcheck="false"
@@ -204,22 +427,35 @@
                 </div>
               </transition>
             </div>
-
-            <!-- Search no-results hint -->
-            <div class="search-no-blocks" v-if="hasQuery && visibleBlocks.length === 0 && currentFile">
-              <p>此文件中没有匹配的内容块</p>
-            </div>
-            <!-- Add block -->
-            <button class="add-block-btn" @click="handleAddBlock" v-if="!hasQuery">
-              <svg width="14" height="14" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4"/>
-              </svg>
-              添加内容块
-            </button>
           </div>
+
+          <!-- Search no-results hint -->
+          <div class="search-no-blocks" v-if="hasQuery && visibleBlocks.length === 0 && currentFile">
+            <p>此文件中没有匹配的内容块</p>
+          </div>
+          <!-- Add block -->
+          <button class="add-block-btn" @click="handleAddBlock" v-if="!hasQuery">
+            <svg width="14" height="14" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4"/>
+            </svg>
+            添加内容块
+          </button>
         </div>
       </template>
     </div>
+
+    <!-- 拖拽图片/视频悬浮提示遮罩（仅拖文件进内容区时出现） -->
+    <div v-if="isPanelDraggingMedia" class="media-drop-overlay">
+      <div class="media-drop-title">松开添加图片 / 视频</div>
+      <div class="media-drop-sub">拖到空白处新建提示词块 · 拖到已有块/卡片上直接追加</div>
+    </div>
+
+    <!-- 媒体灯箱弹窗 -->
+    <MediaLightbox
+      :block-id="lightboxBlockId"
+      :initial-index="lightboxMediaIndex"
+      @close="lightboxBlockId = null"
+    />
 
     <!-- Word count -->
     <div class="word-count" v-if="currentFile">
@@ -235,8 +471,16 @@ import {
   addFile as storeAddFile, selectFile as storeSelectFile,
   highlightText, blockMatchesQuery, formatTime, showToast,
   isGlobalUnlocked, lockGlobal, unlockGlobal, isPasswordFile,
-  exportFileAsText, downloadFile, flushSave
+  exportFileAsText, downloadFile, flushSave,
+  addBlockWithMedia, addMediaToBlock, setFileViewMode
 } from '../stores/useStore.js'
+import MediaLightbox from './MediaLightbox.vue'
+import {
+  resolveMediaSrc,
+  ingestHtmlMediaFiles,
+  pickLocalMediaFiles,
+  isMediaFileName
+} from '../utils/media.js'
 
 const saveIndicatorText = computed(() => {
   if (store.saveStatus === 'saving') return '保存中...'
@@ -252,6 +496,194 @@ const saveIndicatorTitle = computed(() => {
 async function handleManualSave() {
   const ok = await flushSave()
   if (ok) showToast('已保存到本地磁盘')
+}
+
+// =============================================
+// 媒体附件、画廊视图、拖拽与剪贴板粘贴逻辑
+// =============================================
+const activeMediaIdxMap = ref({})
+const lightboxBlockId = ref(null)
+const lightboxMediaIndex = ref(0)
+const dragOverBlockId = ref(null)
+const isPanelDraggingMedia = ref(false)
+let panelDragDepth = 0
+
+const currentViewMode = computed(() => {
+  return currentFile.value?.viewMode === 'gallery' ? 'gallery' : 'list'
+})
+
+function switchViewMode(mode) {
+  if (!currentFile.value) return
+  setFileViewMode(currentFile.value.id, mode)
+}
+
+function getActiveMediaIdx(blockId) {
+  return activeMediaIdxMap.value[blockId] || 0
+}
+
+function setActiveMediaIdx(blockId, idx) {
+  activeMediaIdxMap.value = { ...activeMediaIdxMap.value, [blockId]: idx }
+}
+
+function getActiveMedia(block) {
+  if (!block?.media?.length) return null
+  const idx = getActiveMediaIdx(block.id)
+  return block.media[idx] || block.media[0]
+}
+
+function getBlockTextPreview(block) {
+  return (block?.items || []).map((i) => i.text).filter(Boolean).join(' ').trim()
+}
+
+function openMediaLightbox(blockId, mediaIndex = 0) {
+  lightboxBlockId.value = blockId
+  lightboxMediaIndex.value = mediaIndex
+}
+
+async function copyMediaPath(mediaItem) {
+  const path = mediaItem?.path || mediaItem?.name || ''
+  if (!path) return
+  try {
+    await navigator.clipboard.writeText(path)
+    showToast('已复制本地文件地址')
+  } catch {
+    showToast('复制失败')
+  }
+}
+
+async function handlePickMediaForBlock(blockId) {
+  try {
+    const mediaList = await pickLocalMediaFiles()
+    if (!mediaList.length) return
+    addMediaToBlock(blockId, mediaList)
+    const file = currentFile.value
+    const blk = file?.blocks?.find((b) => b.id === blockId)
+    if (blk) {
+      blk.collapsed = false
+      setActiveMediaIdx(blockId, Math.max(0, (blk.media?.length || 1) - 1))
+    }
+    showToast(`已添加 ${mediaList.length} 个媒体`)
+  } catch (err) {
+    console.error('[Media] 选择媒体失败:', err)
+    showToast('添加媒体失败')
+  }
+}
+
+async function handleMediaPaste(blockId, event) {
+  const files = Array.from(event.clipboardData?.files || []).filter((f) =>
+    isMediaFileName(f.name, f.type)
+  )
+  if (!files.length) return
+  event.preventDefault()
+  try {
+    const mediaList = await ingestHtmlMediaFiles(files, [])
+    if (mediaList.length) {
+      addMediaToBlock(blockId, mediaList)
+      showToast(`已粘贴 ${mediaList.length} 个媒体`)
+    }
+  } catch (err) {
+    console.error('[Media] 粘贴媒体失败:', err)
+    showToast('粘贴媒体失败')
+  }
+}
+
+function canAcceptMediaDrop() {
+  const f = currentFile.value
+  return Boolean(f && f.type !== 'markdown' && f.type !== 'code' && (!isPwdFile.value || isGlobalUnlocked()))
+}
+
+function onPanelDragEnter(e) {
+  if (!canAcceptMediaDrop() || !e.dataTransfer?.types?.includes('Files')) return
+  e.preventDefault()
+  panelDragDepth++
+  isPanelDraggingMedia.value = true
+}
+
+function onPanelDragLeave() {
+  if (panelDragDepth <= 0) return
+  panelDragDepth--
+  if (panelDragDepth <= 0) {
+    panelDragDepth = 0
+    isPanelDraggingMedia.value = false
+    dragOverBlockId.value = null
+  }
+}
+
+function onPanelDragOver(e) {
+  if (!canAcceptMediaDrop() || !e.dataTransfer?.types?.includes('Files')) return
+  e.preventDefault()
+}
+
+async function onPanelDrop(e) {
+  panelDragDepth = 0
+  isPanelDraggingMedia.value = false
+  dragOverBlockId.value = null
+
+  if (!canAcceptMediaDrop() || !e.dataTransfer?.files?.length) return
+  const droppedFiles = Array.from(e.dataTransfer.files).filter((f) =>
+    isMediaFileName(f.name, f.type)
+  )
+  if (!droppedFiles.length) return
+
+  e.preventDefault()
+  e.stopPropagation()
+
+  try {
+    const tauriPaths = window.__QUILL_LAST_DROPPED_PATHS__ || []
+    const mediaList = await ingestHtmlMediaFiles(droppedFiles, tauriPaths)
+    if (!mediaList.length) return
+    const baseTitle = mediaList[0].name.replace(/\.[^.]+$/, '')
+    const newBlock = addBlockWithMedia(baseTitle, mediaList)
+    if (newBlock) {
+      showToast(`已新建提示词块（含 ${mediaList.length} 个媒体）`)
+      if (currentViewMode.value === 'list') {
+        await nextTick()
+        startEdit(newBlock)
+      }
+    }
+  } catch (err) {
+    console.error('[Media] 拖入媒体失败:', err)
+    showToast('拖入媒体失败')
+  }
+}
+
+function onBlockDragOver(blockId, e) {
+  if (!canAcceptMediaDrop() || !e.dataTransfer?.types?.includes('Files')) return
+  dragOverBlockId.value = blockId
+}
+
+function onBlockDragLeave(blockId) {
+  if (dragOverBlockId.value === blockId) {
+    dragOverBlockId.value = null
+  }
+}
+
+async function onBlockDrop(blockId, e) {
+  panelDragDepth = 0
+  isPanelDraggingMedia.value = false
+  dragOverBlockId.value = null
+
+  if (!canAcceptMediaDrop() || !e.dataTransfer?.files?.length) return
+  const droppedFiles = Array.from(e.dataTransfer.files).filter((f) =>
+    isMediaFileName(f.name, f.type)
+  )
+  if (!droppedFiles.length) return
+
+  try {
+    const tauriPaths = window.__QUILL_LAST_DROPPED_PATHS__ || []
+    const mediaList = await ingestHtmlMediaFiles(droppedFiles, tauriPaths)
+    if (!mediaList.length) return
+    addMediaToBlock(blockId, mediaList)
+    const blk = currentFile.value?.blocks?.find((b) => b.id === blockId)
+    if (blk) {
+      blk.collapsed = false
+      setActiveMediaIdx(blockId, Math.max(0, (blk.media?.length || 1) - 1))
+    }
+    showToast(`已追加 ${mediaList.length} 个媒体到该块`)
+  } catch (err) {
+    console.error('[Media] 追加媒体失败:', err)
+    showToast('追加媒体失败')
+  }
 }
 
 import Vditor from 'vditor'
@@ -315,11 +747,28 @@ const sortedBlocks = computed(() => {
 })
 
 // Visible blocks: filter by search query
+// 若在「全局/分类」模式下只命中了文件名而正文未命中，保留展示该文件全部块，避免空白误导
 const visibleBlocks = computed(() => {
   if (!hasQuery.value) return sortedBlocks.value
   const q = store.searchQuery.trim()
-  return sortedBlocks.value.filter(b => blockMatchesQuery(b, q))
+  const matched = sortedBlocks.value.filter(b => blockMatchesQuery(b, q))
+  if (matched.length === 0 && store.searchScope !== 'file' && currentFile.value) {
+    const tokens = q.toLowerCase().split(/\s+/).filter(Boolean)
+    const nameLower = (currentFile.value.name || '').toLowerCase()
+    if (tokens.every(t => nameLower.includes(t))) {
+      return sortedBlocks.value
+    }
+  }
+  return matched
 })
+
+// 搜索命中块正文时自动临时展开显示高亮内容（不破坏块原本的折叠状态）
+function isBlockExpanded(block) {
+  if (!block.collapsed) return true
+  if (!hasQuery.value) return false
+  const q = store.searchQuery.trim()
+  return blockMatchesQuery(block, q)
+}
 
 const isAllExpanded = computed(() => {
   if (!currentFile.value || currentFile.value.type === 'markdown') return false
@@ -1364,6 +1813,378 @@ onUnmounted(() => {
 }
 .save-indicator.error .save-dot {
   background: #c44a3a;
+}
+
+/* View Mode Switch */
+.view-switch {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 2px;
+  background: var(--bg);
+}
+.view-switch button {
+  padding: 3px 9px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  font-family: inherit;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: all 0.14s;
+}
+.view-switch button.active {
+  background: var(--surface);
+  color: var(--text-primary);
+  font-weight: 500;
+  box-shadow: var(--shadow-sm);
+}
+
+/* Drop highlight */
+.content-block.drop-target {
+  background: var(--accent-light);
+  box-shadow: 0 0 0 1.5px var(--accent);
+  border-radius: 6px;
+}
+
+/* List view inline mini media */
+.inline-mini-media {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 8px;
+  flex-shrink: 0;
+}
+.inline-mini-thumb {
+  width: 24px;
+  height: 24px;
+  border-radius: 4px;
+  object-fit: cover;
+  border: 1px solid var(--border);
+  background: #1a1814;
+  display: block;
+}
+.inline-mini-count {
+  font-family: 'DM Sans', sans-serif;
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-left: 2px;
+}
+.block-media-add-btn {
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  border-radius: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+  cursor: pointer;
+  opacity: 0;
+  transition: all 0.14s;
+  font-family: inherit;
+  white-space: nowrap;
+}
+.block-header:hover .block-media-add-btn {
+  opacity: 1;
+}
+.block-media-add-btn:hover {
+  background: var(--surface-hover);
+  color: var(--accent);
+}
+
+/* List view expanded media strip */
+.block-media-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 6px 0 10px;
+  align-items: center;
+}
+.media-thumb-tile {
+  position: relative;
+  width: 116px;
+  height: 76px;
+  border-radius: 6px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: #1a1814;
+  cursor: pointer;
+  transition: transform 0.14s, border-color 0.14s;
+}
+.media-thumb-tile:hover {
+  transform: translateY(-1px);
+  border-color: var(--accent);
+}
+.media-thumb-tile img,
+.media-thumb-tile video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.tile-badge {
+  position: absolute;
+  bottom: 4px;
+  left: 4px;
+  background: rgba(20, 18, 16, 0.72);
+  color: #fff;
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  backdrop-filter: blur(4px);
+}
+.tile-path-btn {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  border: none;
+  background: rgba(20, 18, 16, 0.72);
+  color: #fff;
+  font-size: 10px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.14s;
+}
+.media-thumb-tile:hover .tile-path-btn {
+  opacity: 1;
+}
+.add-media-inline {
+  height: 76px;
+  padding: 0 12px;
+  border: 1px dashed var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-family: inherit;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  cursor: pointer;
+  transition: all 0.14s;
+}
+.add-media-inline:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-light);
+}
+
+/* Gallery View */
+.gallery-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(256px, 1fr));
+  gap: 16px;
+  align-items: start;
+  margin-bottom: 16px;
+}
+.gallery-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.gallery-card:hover {
+  border-color: var(--text-muted);
+  box-shadow: var(--shadow-md);
+}
+.gallery-card.drop-target {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-light);
+}
+.g-stage {
+  position: relative;
+  aspect-ratio: 16 / 10;
+  background: #1a1814;
+  cursor: pointer;
+  overflow: hidden;
+}
+.g-stage img,
+.g-stage video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.g-stage.empty-media {
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  font-size: 12px;
+  gap: 4px;
+  border-bottom: 1px solid var(--border-light);
+}
+.g-empty-sub {
+  font-size: 11px;
+  opacity: 0.75;
+}
+.g-badges {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  right: 8px;
+  display: flex;
+  justify-content: space-between;
+  pointer-events: none;
+}
+.g-pill {
+  background: rgba(26, 24, 20, 0.7);
+  backdrop-filter: blur(6px);
+  color: #fff;
+  font-size: 10.5px;
+  padding: 2px 7px;
+  border-radius: 99px;
+}
+.g-pill.video {
+  background: rgba(196, 93, 58, 0.88);
+}
+.g-sub-dots {
+  position: absolute;
+  bottom: 7px;
+  left: 8px;
+  display: flex;
+  gap: 4px;
+}
+.g-sub-thumb {
+  width: 28px;
+  height: 20px;
+  border-radius: 4px;
+  overflow: hidden;
+  border: 1.5px solid rgba(255, 255, 255, 0.5);
+  opacity: 0.8;
+  padding: 0;
+  background: #000;
+  cursor: pointer;
+}
+.g-sub-thumb.active {
+  border-color: #fff;
+  opacity: 1;
+}
+.g-sub-thumb img,
+.g-sub-thumb video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.g-head {
+  padding: 10px 12px 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.g-title {
+  font-family: 'Cormorant Garamond', serif;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+.g-drawer {
+  border-top: 1px solid var(--border-light);
+  background: var(--bg);
+}
+.g-drawer-bar {
+  padding: 7px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+}
+.g-drawer-bar:hover {
+  color: var(--text-primary);
+}
+.g-drawer-snippet {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+.g-drawer-toggle {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.g-drawer-editor {
+  padding: 0 12px 10px;
+}
+.g-textarea {
+  width: 100%;
+  min-height: 76px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text-primary);
+  padding: 7px 9px;
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 1.6;
+  resize: vertical;
+  outline: none;
+}
+.g-textarea:focus {
+  border-color: var(--accent);
+}
+.g-drawer-meta {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+.g-link-btn {
+  border: none;
+  background: transparent;
+  font-family: inherit;
+  font-size: 11px;
+  color: var(--text-secondary);
+  padding: 2px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.g-link-btn:hover {
+  background: var(--surface-hover);
+  color: var(--accent);
+}
+
+/* Global Media Drop Overlay */
+.media-drop-overlay {
+  position: absolute;
+  inset: 16px;
+  background: rgba(250, 249, 247, 0.9);
+  backdrop-filter: blur(4px);
+  border: 1.5px dashed var(--accent);
+  border-radius: var(--radius-lg);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: var(--accent);
+  z-index: 60;
+  pointer-events: none;
+}
+.media-drop-title {
+  font-size: 15px;
+  font-weight: 500;
+}
+.media-drop-sub {
+  font-size: 12px;
+  color: var(--text-secondary);
 }
 
 </style>

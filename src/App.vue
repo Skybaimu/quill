@@ -25,6 +25,7 @@ import BlockMenu from './components/BlockMenu.vue'
 import LockOverlay from './components/LockOverlay.vue'
 import Toast from './components/Toast.vue'
 import { store, addCategory, selectCategory, addFile, selectFile, showToast } from './stores/useStore.js'
+import { isMediaFileName } from './utils/media.js'
 
 const filePanelRef = ref(null)
 
@@ -144,6 +145,7 @@ onMounted(async () => {
       appWindow.onDragDropEvent((event) => {
         if (event.payload.type === 'enter' || event.payload.type === 'drop') {
           lastTauriDroppedPaths = event.payload.paths || []
+          window.__QUILL_LAST_DROPPED_PATHS__ = lastTauriDroppedPaths
         }
       })
     }).catch(err => console.error('Failed to init drag-drop event:', err))
@@ -155,6 +157,13 @@ onMounted(async () => {
   window.addEventListener('drop', async (e) => {
     // Skip if no files (internal drag from our components won't have Files type)
     if (!e.dataTransfer?.files?.length) return
+
+    // 如果拖入的文件中包含图片或视频，且目标在右侧内容区，交由 ContentPanel 处理媒体提示词绑定
+    const droppedFiles = Array.from(e.dataTransfer.files)
+    const hasMediaFiles = droppedFiles.some((f) => isMediaFileName(f.name, f.type))
+    if (hasMediaFiles && e.target?.closest?.('.content-panel')) {
+      return
+    }
 
     const items = Array.from(e.dataTransfer.items || [])
     const entries = items.map(i => i.webkitGetAsEntry?.()).filter(Boolean)

@@ -39,7 +39,7 @@
         <input
           type="text"
           class="search-input"
-          placeholder="搜索..."
+          :placeholder="searchPlaceholder"
           v-model="store.searchQuery"
           @keydown.escape="store.searchQuery = ''"
           @focus="scopeOpen = false"
@@ -52,6 +52,12 @@
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/>
           </svg>
         </button>
+      </div>
+      <!-- 搜索状态提示条 -->
+      <div v-if="store.searchQuery.trim()" class="search-status-bar">
+        <span v-if="store.searchScope === 'global'">全局找到 {{ filteredFiles.length }} 个文件</span>
+        <span v-else-if="store.searchScope === 'category'">当前分类找到 {{ filteredFiles.length }} 个文件</span>
+        <span v-else>当前文件匹配 {{ currentFileMatchCount }} 处（右侧已高亮）</span>
       </div>
     </div>
 
@@ -96,7 +102,7 @@
                 autofocus
               />
             </template>
-            <span v-else class="file-name-text">{{ file.name }}</span>
+            <span v-else class="file-name-text" v-html="getFileNameHtml(file)"></span>
           </div>
           <!-- 导出按钮 -->
           <button class="file-export" @click.stop="handleExport($event, file)" title="导出">
@@ -110,7 +116,19 @@
             </svg>
           </button>
         </div>
+        <!-- 搜索命中上下文摘要 -->
+        <div
+          v-if="store.searchQuery.trim() && store.searchScope !== 'file' && getSearchSnippetHtml(file)"
+          class="file-search-snippet"
+          v-html="getSearchSnippetHtml(file)"
+        ></div>
         <div class="file-meta">
+          <span
+            v-if="store.searchQuery.trim() && store.searchScope === 'global' && file._catName"
+            class="file-cat-badge"
+          >
+            {{ file._catName }}
+          </span>
           <span class="file-tag" :class="'tag-' + file.tag?.toLowerCase()">{{ file.tag }}</span>
           <span v-if="file.locked" class="file-lock">🔒</span>
           <span class="file-count">{{ getFileItemCount(file) }} {{ file.type === 'markdown' ? '字符' : '条' }}</span>
@@ -163,7 +181,7 @@
 <script setup>
 import { computed, ref, nextTick, onMounted, onUnmounted } from 'vue'
 import {
-  store, getSortedFiles, getPreview, selectFile,
+  store, getSortedFiles, getPreview, selectFile, findFile, blockMatchesQuery,
   addFile as storeAddFile, getCurrentCat,
   highlightText, formatTime, showToast,
   exportFileAsText, exportFileAsJson, downloadFile,
@@ -173,9 +191,9 @@ import {
 import { logger } from '../utils/logger.js'
 
 const scopes = [
-  { key: 'file', label: '文件' },
+  { key: 'global', label: '全局' },
   { key: 'category', label: '分类' },
-  { key: 'global', label: '全局' }
+  { key: 'file', label: '当前文件' }
 ]
 
 const editingFileId = ref(null)
@@ -191,40 +209,140 @@ const exportMenuStyle = ref({})
 const exportFile = ref(null)
 
 const currentCatName = computed(() => getCurrentCat()?.name || '')
-const currentScopeLabel = computed(() => scopes.find(s => s.key === store.searchScope)?.label || '文件')
+const currentScopeLabel = computed(() => scopes.find(s => s.key === store.searchScope)?.label || '全局')
+const searchPlaceholder = computed(() => {
+  if (store.searchScope === 'global') return '全局搜索所有分类和内容...'
+  if (store.searchScope === 'category') return `在「${currentCatName.value || '当前分类'}」中搜索...`
+  return '在当前文件内搜索...'
+})
+
+function escapeHtmlBasic(str) {
+  return (str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+}
+
+/** 检查单个文件是否匹配多关键词，并提取命中摘要 */
+function matchFileWithTokens(file, tokens) {
+  const nameLower = (file.name || '').toLowerCase()
+  const isLockedSecret = isPasswordFile(file.id) && !isGlobalUnlocked()
+
+  // 未解锁的密码文件仅允许搜文件名，绝不通过正文泄漏密码内容
+  if (isLockedSecret) {
+    return tokens.every((t) => nameLower.includes(t))
+  }
+
+  const parts = [file.name || '']
+  if (file.type === 'markdown' || file.type === 'code') {
+    parts.push(file.content || '')
+  } else if (Array.isArray(file.blocks)) {
+    for (const b of file.blocks) {
+      parts.push(b.title || '')
+      for (const i of b.items || []) {
+        if (i.label) parts.push(i.label)
+        if (i.text) parts.push(i.text)
+      }
+      for (const m of b.media || []) {
+        if (m.name) parts.push(m.name)
+      }
+    }
+  }
+  const fullText = parts.join('\n').toLowerCase()
+  return tokens.every((t) => fullText.includes(t))
+}
+
+function extractMatchSnippet(file, tokens) {
+  if (isPasswordFile(file.id) && !isGlobalUnlocked()) return ''
+
+  const candidates = []
+  if (file.type === 'markdown' || file.type === 'code') {
+    if (file.content) candidates.push(file.content)
+  } else if (Array.isArray(file.blocks)) {
+    for (const b of file.blocks) {
+      if (b.title) candidates.push(b.title)
+      for (const i of b.items || []) {
+        if (i.text) candidates.push(i.text)
+      }
+      for (const m of b.media || []) {
+        if (m.name) candidates.push(`📎 ${m.name}`)
+      }
+    }
+  }
+
+  for (const raw of candidates) {
+    const lower = raw.toLowerCase()
+    const hitIdx = tokens.map((t) => lower.indexOf(t)).find((idx) => idx !== -1)
+    if (hitIdx !== undefined) {
+      const start = Math.max(0, hitIdx - 14)
+      const end = Math.min(raw.length, hitIdx + 44)
+      const prefix = start > 0 ? '...' : ''
+      const suffix = end < raw.length ? '...' : ''
+      return prefix + raw.slice(start, end).replace(/\s+/g, ' ') + suffix
+    }
+  }
+  return ''
+}
 
 const filteredFiles = computed(() => {
-  const files = getSortedFiles(store.currentCat)
-  const q = store.searchQuery.toLowerCase().trim()
-  if (!q) return files
+  const currentCatFiles = getSortedFiles(store.currentCat)
+  const q = store.searchQuery.trim()
+  if (!q) return currentCatFiles
 
-  if (store.searchScope === 'file') return files
+  // 「当前文件」模式：保持当前分类文件列表不动，仅在右侧过滤高亮当前文件
+  if (store.searchScope === 'file') return currentCatFiles
 
-  const matchesQuery = (f) => {
-    if (f.name.toLowerCase().includes(q)) return true
-    if (f.type === 'markdown' && f.content?.toLowerCase().includes(q)) return true
-    if (f.blocks) {
-      return f.blocks.some(b =>
-        b.title.toLowerCase().includes(q) ||
-        (b.items || []).some(i => i.text.toLowerCase().includes(q))
-      )
-    }
-    return false
-  }
+  const tokens = q.toLowerCase().split(/\s+/).filter(Boolean)
+  if (!tokens.length) return currentCatFiles
 
+  // 「分类」模式：只搜当前分类下的文件
   if (store.searchScope === 'category') {
-    return files.filter(matchesQuery)
+    return currentCatFiles.filter((f) => matchFileWithTokens(f, tokens))
   }
 
-  // Global search
-  const allMatchingIds = new Set()
-  for (const catId in store.files) {
-    for (const f of store.files[catId]) {
-      if (matchesQuery(f)) allMatchingIds.add(f.id)
+  // 「全局」模式：跨所有分类搜索全部文件，并附带所属分类信息
+  const results = []
+  for (const cat of store.categories) {
+    const catFiles = getSortedFiles(cat.id)
+    for (const f of catFiles) {
+      if (matchFileWithTokens(f, tokens)) {
+        results.push({
+          ...f,
+          _catId: cat.id,
+          _catName: cat.name
+        })
+      }
     }
   }
-  return files.filter(f => allMatchingIds.has(f.id))
+  return results
 })
+
+const currentFileMatchCount = computed(() => {
+  const q = store.searchQuery.trim()
+  if (!q) return 0
+  const file = store.currentFile ? findFile(store.currentFile) : null
+  if (!file) return 0
+  if (file.type === 'markdown' || file.type === 'code') {
+    const lower = (file.content || '').toLowerCase()
+    const first = q.toLowerCase().split(/\s+/).filter(Boolean)[0]
+    if (!first) return 0
+    return lower.split(first).length - 1
+  }
+  return (file.blocks || []).filter((b) => blockMatchesQuery(b, q)).length
+})
+
+function getFileNameHtml(file) {
+  const safeName = escapeHtmlBasic(file.name)
+  const q = store.searchQuery.trim()
+  if (q && store.searchScope !== 'file') return highlightText(safeName, q)
+  return safeName
+}
+
+function getSearchSnippetHtml(file) {
+  const q = store.searchQuery.trim()
+  if (!q) return ''
+  const tokens = q.toLowerCase().split(/\s+/).filter(Boolean)
+  const snippet = extractMatchSnippet(file, tokens)
+  if (!snippet) return ''
+  return highlightText(escapeHtmlBasic(snippet), q)
+}
 
 function getFilePreview(file) { return getPreview(file) }
 function getFilePreviewHtml(file) {
@@ -255,20 +373,27 @@ function handleAddFile() {
 }
 
 function handleFileClick(file) {
+  const switchAndSelect = () => {
+    if (file._catId && file._catId !== store.currentCat) {
+      store.currentCat = file._catId
+    }
+    selectFile(file.id)
+  }
+
   if (isPasswordFile(file.id)) {
     if (!isGlobalUnlocked()) {
       store.lockFileId = '__global__'
       store.lockMode = 'unlock'
       store.lockCallback = () => {
-        unlockGlobal() // <--- Fix: Mark as unlocked globally
-        selectFile(file.id)
+        unlockGlobal()
+        switchAndSelect()
       }
       store.lockVisible = true
     } else {
-      selectFile(file.id)
+      switchAndSelect()
     }
   } else {
-    selectFile(file.id)
+    switchAndSelect()
   }
 }
 
@@ -560,7 +685,40 @@ defineExpose({ editingFileId })
 .file-count { font-size: 11px; }
 .file-time { font-size: 10px; margin-left: auto; color: var(--text-muted); }
 
-:deep(.search-hl) { background: #fef08a; color: inherit; padding: 1px 2px; border-radius: 2px; }
+:deep(.search-hl) { background: #fef08a; color: #1a1814; padding: 0 2px; border-radius: 2px; }
+
+.search-status-bar {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 0 2px;
+}
+
+.file-search-snippet {
+  margin-top: 4px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  word-break: break-all;
+}
+
+.file-cat-badge {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--surface-hover);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: 10px;
+  max-width: 90px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 .file-empty {
   display: flex; flex-direction: column; align-items: center; justify-content: center;

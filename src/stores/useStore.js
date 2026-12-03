@@ -146,7 +146,7 @@ const store = reactive({
   currentFile: null,
   sidebarCollapsed: false,
   filePanelCollapsed: false,
-  searchScope: 'file',
+  searchScope: 'global',
   searchQuery: '',
   mdEditMode: 'ir',
   mdTocCollapsed: true,
@@ -388,22 +388,34 @@ function escapeRegex(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-// Highlight matching text in a string
+// Highlight matching text in a string (支持空格分隔多关键词高亮)
 export function highlightText(text, query) {
   if (!query || !text) return text
-  const re = new RegExp(`(${escapeRegex(query)})`, 'gi')
+  const tokens = query
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map(escapeRegex)
+  if (!tokens.length) return text
+  const re = new RegExp(`(${tokens.join('|')})`, 'gi')
   return text.replace(re, '<mark class="search-hl">$1</mark>')
 }
 
-// Check if a block matches the search query
+// Check if a block matches the search query (支持空格分隔多关键词 AND 匹配)
 export function blockMatchesQuery(block, query) {
   if (!query) return true
-  const q = query.toLowerCase()
-  if (block.title.toLowerCase().includes(q)) return true
-  return (block.items || []).some(i =>
-    (i.label || '').toLowerCase().includes(q) ||
-    (i.text || '').toLowerCase().includes(q)
-  )
+  const tokens = query.toLowerCase().trim().split(/\s+/).filter(Boolean)
+  if (!tokens.length) return true
+
+  const haystack = [
+    block.title || '',
+    ...(block.items || []).map((i) => `${i.label || ''} ${i.text || ''}`),
+    ...(block.media || []).map((m) => m.name || '')
+  ]
+    .join('\n')
+    .toLowerCase()
+
+  return tokens.every((t) => haystack.includes(t))
 }
 
 // Format timestamp to relative time
@@ -532,11 +544,56 @@ export function addBlock() {
     collapsed: false,
     starred: false,
     order: file.blocks.length,
+    media: [],
     items: [{ id: 'i' + uid(), label: '', text: '', type: 'text' }]
   }
   file.blocks.push(block)
   file.updatedAt = Date.now()
   return block
+}
+
+export function addBlockWithMedia(title, mediaList = []) {
+  const file = findFile(store.currentFile)
+  if (!file || !file.blocks) return null
+  const block = {
+    id: 'b' + uid(),
+    title: title || '标题 ' + (file.blocks.length + 1),
+    collapsed: false,
+    starred: false,
+    order: file.blocks.length,
+    media: Array.isArray(mediaList) ? [...mediaList] : [],
+    items: [{ id: 'i' + uid(), label: '', text: '', type: 'text' }]
+  }
+  file.blocks.push(block)
+  file.updatedAt = Date.now()
+  return block
+}
+
+export function addMediaToBlock(blockId, mediaList = []) {
+  const file = findFile(store.currentFile)
+  if (!file || !file.blocks || !mediaList.length) return false
+  const block = file.blocks.find(b => b.id === blockId)
+  if (!block) return false
+  if (!Array.isArray(block.media)) block.media = []
+  block.media.push(...mediaList)
+  file.updatedAt = Date.now()
+  return true
+}
+
+export function removeMediaFromBlock(blockId, mediaId) {
+  const file = findFile(store.currentFile)
+  if (!file || !file.blocks) return false
+  const block = file.blocks.find(b => b.id === blockId)
+  if (!block || !Array.isArray(block.media)) return false
+  block.media = block.media.filter(m => m.id !== mediaId)
+  file.updatedAt = Date.now()
+  return true
+}
+
+export function setFileViewMode(fileId, mode) {
+  const file = findFile(fileId)
+  if (!file) return
+  file.viewMode = mode === 'gallery' ? 'gallery' : 'list'
 }
 
 export function deleteFile(fileId) {
