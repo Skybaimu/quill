@@ -20,6 +20,16 @@
           <span class="bc-time" v-if="fileTime"> · {{ fileTime }}</span>
         </div>
         <div class="content-breadcrumb" v-else>选择文件</div>
+        <button
+          v-if="store.storageReady"
+          class="save-indicator"
+          :class="store.saveStatus"
+          :title="saveIndicatorTitle"
+          @click="handleManualSave"
+        >
+          <span class="save-dot"></span>
+          <span>{{ saveIndicatorText }}</span>
+        </button>
       </div>
       <div class="content-actions" v-if="currentFile">
         <button class="action-btn" v-if="isPwdFile && isGlobalUnlocked()" @click="lockNow" title="立即锁定">
@@ -225,8 +235,24 @@ import {
   addFile as storeAddFile, selectFile as storeSelectFile,
   highlightText, blockMatchesQuery, formatTime, showToast,
   isGlobalUnlocked, lockGlobal, unlockGlobal, isPasswordFile,
-  exportFileAsText, downloadFile
+  exportFileAsText, downloadFile, flushSave
 } from '../stores/useStore.js'
+
+const saveIndicatorText = computed(() => {
+  if (store.saveStatus === 'saving') return '保存中...'
+  if (store.saveStatus === 'error') return '保存失败，点击重试'
+  return '已保存'
+})
+
+const saveIndicatorTitle = computed(() => {
+  if (store.saveStatus === 'error') return `保存失败：${store.saveError || '未知错误'}（点击重试）`
+  return store.storagePath ? `本地存储路径：${store.storagePath}（点击立即保存）` : '数据已保存到本地（点击立即保存）'
+})
+
+async function handleManualSave() {
+  const ok = await flushSave()
+  if (ok) showToast('已保存到本地磁盘')
+}
 
 import Vditor from 'vditor'
 import 'vditor/dist/index.css'
@@ -1300,6 +1326,44 @@ onUnmounted(() => {
   border-right: 4px solid transparent;
   border-top: 4px solid var(--text-secondary);
   pointer-events: none;
+}
+
+/* Save Status Indicator */
+.save-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  margin-left: 6px;
+  border-radius: 99px;
+  border: 1px solid transparent;
+  background: transparent;
+  font-size: 11px;
+  color: var(--text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: all 0.15s ease;
+}
+.save-indicator:hover {
+  background: var(--surface-hover, rgba(0, 0, 0, 0.04));
+  color: var(--text-secondary);
+}
+.save-indicator .save-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #4a8c6f;
+}
+.save-indicator.saving .save-dot {
+  background: #d4943a;
+}
+.save-indicator.error {
+  color: #c44a3a;
+  background: #fdf0ef;
+  border-color: #f3cbc6;
+}
+.save-indicator.error .save-dot {
+  background: #c44a3a;
 }
 
 </style>

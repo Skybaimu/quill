@@ -1,5 +1,6 @@
 import { reactive, computed, watch, toRaw } from 'vue'
 import { logger } from '../utils/logger.js'
+import { loadPersistedData, savePersistedData, isTauriEnv } from '../utils/storage.js'
 
 function uid() {
   return Date.now().toString(36) + Math.random().toString(36).substr(2, 5)
@@ -129,19 +130,19 @@ Quill 轻量笔记是一款**轻快、优雅、安全**的知识管理与灵感�
   passwords: {}
 }
 
-// Load from localStorage or use default
-function loadData() {
-  try {
-    const saved = localStorage.getItem('quill-data')
-    if (saved) return JSON.parse(saved)
-  } catch (e) { /* ignore */ }
-  return JSON.parse(JSON.stringify(defaultData))
-}
+// 初始先用默认数据结构占位，真正数据由 initStoreStorage() 从本地磁盘/IndexedDB 异步加载
+const initialData = JSON.parse(JSON.stringify(defaultData))
 
 const store = reactive({
-  ...loadData(),
+  ...initialData,
+  // Storage status
+  storageReady: false,
+  saveStatus: 'idle', // 'idle' | 'saving' | 'saved' | 'error'
+  lastSavedAt: 0,
+  saveError: '',
+  storagePath: '',
   // UI state
-  currentCat: loadData().categories[0]?.id || 'c1',
+  currentCat: initialData.categories[0]?.id || 'c1',
   currentFile: null,
   sidebarCollapsed: false,
   filePanelCollapsed: false,
@@ -194,17 +195,145 @@ export function lockGlobal() {
   store.globalUnlockedUntil = 0
 }
 
-// Auto-save to localStorage
+// =============================================
+// 可靠持久化存储：防抖自动保存 + 关闭前强制刷盘 + 错误告警
+// =============================================
 let saveTimeout = null
+let isHydrating = true
+let hasPendingChanges = false
+let initPromise = null
+
+function buildPersistPayload() {
+  return {
+    categories: toRaw(store.categories),
+    files: toRaw(store.files),
+    passwords: toRaw(store.passwords)
+  }
+}
+
+export async function flushSave() {
+  if (!store.storageReady || isHydrating) return true
+  if (saveTimeout) {
+    clearTimeout(saveTimeout)
+    saveTimeout = null
+  }
+  hasPendingChanges = false
+  store.saveStatus = 'saving'
+  store.saveError = ''
+
+  try {
+    await savePersistedData(buildPersistPayload())
+    store.saveStatus = 'saved'
+    store.lastSavedAt = Date.now()
+    return true
+  } catch (err) {
+    const msg = err?.message || String(err)
+    store.saveStatus = 'error'
+    store.saveError = msg
+    logger.error('Storage', '数据保存失败', msg)
+    showToast('保存失败：' + msg)
+    return false
+  }
+}
+
+export function initStoreStorage() {
+  if (initPromise) return initPromise
+
+  initPromise = (async () => {
+    isHydrating = true
+    try {
+      const { data, migrated, path } = await loadPersistedData()
+      store.storagePath = path || ''
+
+      if (data && data.categories && data.files) {
+        store.categories = data.categories
+        store.files = data.files
+        store.passwords = data.passwords || {}
+
+        // 修正当前选中的分类和文件
+        if (!store.categories.some(c => c.id === store.currentCat)) {
+          store.currentCat = store.categories[0]?.id || null
+        }
+        if (store.currentCat) {
+          const catFiles = store.files[store.currentCat] || []
+          if (!catFiles.some(f => f.id === store.currentFile)) {
+            store.currentFile = catFiles[0]?.id || null
+          }
+        }
+      }
+
+      store.storageReady = true
+      store.saveStatus = 'saved'
+      store.lastSavedAt = Date.now()
+
+      if (migrated) {
+        logger.info('Storage', '已自动从 localStorage 迁移至本地文件存储', path)
+        showToast('数据已自动迁移至本地磁盘存储，不再受 5MB 限制')
+      }
+    } catch (err) {
+      logger.error('Storage', '初始化读取本地数据失败', err)
+      store.storageReady = true
+      store.saveStatus = 'error'
+      store.saveError = err?.message || String(err)
+      showToast('读取本地数据失败，请检查数据目录权限')
+    } finally {
+      // 等 Vue 本轮响应式更新结束后再放开自动保存，防止初始赋值触发多余写盘
+      setTimeout(() => {
+        isHydrating = false
+      }, 0)
+    }
+  })()
+
+  return initPromise
+}
+
+// 监听数据变更并防抖写入本地磁盘（500ms）
 watch(() => {
   const { categories, files, passwords } = store
   return { categories, files, passwords }
-}, (val) => {
+}, () => {
+  if (!store.storageReady || isHydrating) return
+  hasPendingChanges = true
+  store.saveStatus = 'saving'
   if (saveTimeout) clearTimeout(saveTimeout)
   saveTimeout = setTimeout(() => {
-    localStorage.setItem('quill-data', JSON.stringify(val))
-  }, 1000)
+    flushSave()
+  }, 500)
 }, { deep: true })
+
+// 窗口切后台或即将卸载时强制刷盘
+if (typeof window !== 'undefined') {
+  window.addEventListener('beforeunload', () => {
+    if (hasPendingChanges || saveTimeout) {
+      flushSave()
+    }
+  })
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden' && (hasPendingChanges || saveTimeout)) {
+      flushSave()
+    }
+  })
+
+  // Tauri 桌面端：关闭窗口前等待磁盘写入彻底完成后再放行
+  if (isTauriEnv()) {
+    import('@tauri-apps/api/webviewWindow')
+      .then(({ getCurrentWebviewWindow }) => {
+        const win = getCurrentWebviewWindow()
+        win.onCloseRequested(async (event) => {
+          if (hasPendingChanges || saveTimeout || store.saveStatus === 'saving') {
+            event.preventDefault()
+            await flushSave()
+            await win.destroy()
+          }
+        })
+      })
+      .catch((err) => console.warn('[Storage] 注册窗口关闭保护失败:', err))
+  }
+}
+
+// 模块加载时立即启动异步读取
+initStoreStorage()
 
 // Computed helpers
 export function getSortedCategories() {
@@ -598,6 +727,7 @@ export function importFromJson(jsonStr, mode = 'merge') {
       }
       Object.assign(store.passwords, data.passwords || {})
     }
+    flushSave()
     showToast('导入成功')
     return true
   } catch (e) {
