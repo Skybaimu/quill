@@ -209,6 +209,12 @@ fn open_media_external(path: String) -> Result<(), String> {
     Ok(())
 }
 
+/// 刷盘完成后安全退出应用（兜底避免前端 window.destroy 权限或状态异常导致无法关闭）
+#[tauri::command]
+fn force_exit_app(app: tauri::AppHandle) {
+    app.exit(0);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -226,7 +232,8 @@ pub fn run() {
             save_store_data,
             save_pasted_media,
             reveal_in_folder,
-            open_media_external
+            open_media_external,
+            force_exit_app
         ])
         .setup(|app| {
             if cfg!(debug_assertions) {

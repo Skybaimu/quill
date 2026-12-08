@@ -315,16 +315,32 @@ if (typeof window !== 'undefined') {
     }
   })
 
-  // Tauri 桌面端：关闭窗口前等待磁盘写入彻底完成后再放行
+  // Tauri 桌面端：关闭窗口前等待磁盘写入彻底完成后再放行（带防重入与原生退出兜底）
   if (isTauriEnv()) {
+    let isClosing = false
     import('@tauri-apps/api/webviewWindow')
       .then(({ getCurrentWebviewWindow }) => {
         const win = getCurrentWebviewWindow()
         win.onCloseRequested(async (event) => {
+          if (isClosing) return
           if (hasPendingChanges || saveTimeout || store.saveStatus === 'saving') {
+            isClosing = true
             event.preventDefault()
-            await flushSave()
-            await win.destroy()
+            try {
+              await flushSave()
+            } catch (e) {
+              console.error('[Storage] 关闭前刷盘异常:', e)
+            }
+            try {
+              await win.destroy()
+            } catch {
+              try {
+                const { invoke } = await import('@tauri-apps/api/core')
+                await invoke('force_exit_app')
+              } catch (err) {
+                console.error('[Storage] 强制退出失败:', err)
+              }
+            }
           }
         })
       })
