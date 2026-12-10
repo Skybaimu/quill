@@ -417,6 +417,8 @@
                         @compositionstart="isComposing = true"
                         @compositionend="onCompositionEnd(block, $event)"
                         @input="handleInput(block, $event)"
+                        @focus="autoGrow($event.target)"
+                        @blur="onTextareaBlur(block.id)"
                         @paste="handleMediaPaste(block.id, $event)"
                         @keydown.esc="$event.target.blur()"
                         ref="blockTextareaRef"
@@ -855,7 +857,25 @@ const highlightedCode = computed(() => {
 // Block operations
 function toggleBlock(block) {
   block.collapsed = !block.collapsed
+  if (block.collapsed && editingBlockId.value === block.id) {
+    editingBlockId.value = null
+  }
 }
+
+function onTextareaBlur(blockId) {
+  if (editingBlockId.value === blockId) {
+    editingBlockId.value = null
+  }
+}
+
+// 切换分类或文件时立即退出编辑态，防止重新切回时 textarea 退回默认 120px 高度被截断
+watch(
+  () => [store.currentCat, store.currentFile],
+  () => {
+    editingBlockId.value = null
+    renamingBlockId.value = null
+  }
+)
 
 function doExpandAll() {
   if (currentFile.value?.blocks) {

@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -8,8 +9,32 @@ use tauri::{Emitter, Manager};
 const DATA_FILE_NAME: &str = "quill-data.json";
 const BACKUP_FILE_NAME: &str = "quill-data.json.bak";
 const TEMP_FILE_NAME: &str = "quill-data.json.tmp";
+const STORAGE_CONFIG_NAME: &str = "storage-config.json";
 
-fn resolve_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+#[derive(Debug, Serialize, Deserialize)]
+struct StorageConfig {
+    data_dir: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StorageInfo {
+    data_dir: String,
+    default_dir: String,
+    is_custom: bool,
+    data_file_size: u64,
+    media_count: usize,
+    media_size: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MigrateResult {
+    new_dir: String,
+    moved_media_count: usize,
+}
+
+fn default_app_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     let dir = app
         .path()
         .app_data_dir()
@@ -18,10 +43,221 @@ fn resolve_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+fn resolve_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let base_dir = default_app_data_dir(app)?;
+    let cfg_path = base_dir.join(STORAGE_CONFIG_NAME);
+
+    if cfg_path.exists() {
+        if let Ok(raw) = fs::read_to_string(&cfg_path) {
+            if let Ok(cfg) = serde_json::from_str::<StorageConfig>(&raw) {
+                let custom = PathBuf::from(cfg.data_dir.trim());
+                if !cfg.data_dir.trim().is_empty() && fs::create_dir_all(&custom).is_ok() {
+                    return Ok(custom);
+                }
+            }
+        }
+    }
+
+    Ok(base_dir)
+}
+
+/// 跨盘安全移动文件（先尝试 rename，跨分区则 copy + sync + remove）
+fn move_file_cross_device(src: &Path, dst: &Path) -> Result<(), String> {
+    if !src.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败: {}", e))?;
+    }
+    if fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    fs::copy(src, dst).map_err(|e| format!("复制文件失败 ({} -> {}): {}", src.display(), dst.display(), e))?;
+    fs::remove_file(src).map_err(|e| format!("删除源文件失败 ({}): {}", src.display(), e))?;
+    Ok(())
+}
+
+fn calc_dir_media_stats(media_dir: &Path) -> (usize, u64) {
+    if !media_dir.exists() {
+        return (0, 0);
+    }
+    let mut count = 0usize;
+    let mut total_bytes = 0u64;
+    if let Ok(entries) = fs::read_dir(media_dir) {
+        for entry in entries.flatten() {
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() {
+                    count += 1;
+                    total_bytes += meta.len();
+                }
+            }
+        }
+    }
+    (count, total_bytes)
+}
+
 #[tauri::command]
 fn get_data_file_path(app: tauri::AppHandle) -> Result<String, String> {
     let dir = resolve_data_dir(&app)?;
     Ok(dir.join(DATA_FILE_NAME).to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn get_storage_info(app: tauri::AppHandle) -> Result<StorageInfo, String> {
+    let default_dir = default_app_data_dir(&app)?;
+    let data_dir = resolve_data_dir(&app)?;
+    let data_file = data_dir.join(DATA_FILE_NAME);
+    let data_file_size = fs::metadata(&data_file).map(|m| m.len()).unwrap_or(0);
+    let (media_count, media_size) = calc_dir_media_stats(&data_dir.join("media"));
+
+    Ok(StorageInfo {
+        data_dir: data_dir.to_string_lossy().to_string(),
+        default_dir: default_dir.to_string_lossy().to_string(),
+        is_custom: data_dir != default_dir,
+        data_file_size,
+        media_count,
+        media_size,
+    })
+}
+
+/// 更改数据与媒体存储目录，并将旧目录下的笔记数据与 media 媒体文件自动剪切迁移过去
+#[tauri::command]
+fn change_storage_dir(app: tauri::AppHandle, new_dir: String) -> Result<MigrateResult, String> {
+    let trimmed = new_dir.trim();
+    if trimmed.is_empty() {
+        return Err("目标目录路径不能为空".to_string());
+    }
+    let target_dir = PathBuf::from(trimmed);
+    let old_dir = resolve_data_dir(&app)?;
+
+    if target_dir == old_dir {
+        return Ok(MigrateResult {
+            new_dir: target_dir.to_string_lossy().to_string(),
+            moved_media_count: 0,
+        });
+    }
+
+    fs::create_dir_all(&target_dir).map_err(|e| format!("无法创建目标目录: {}", e))?;
+
+    // 1. 剪切迁移 media/ 目录中的所有图片/视频
+    let old_media_dir = old_dir.join("media");
+    let new_media_dir = target_dir.join("media");
+    let mut moved_media_count = 0usize;
+
+    if old_media_dir.exists() {
+        fs::create_dir_all(&new_media_dir).map_err(|e| format!("无法创建目标 media 目录: {}", e))?;
+        if let Ok(entries) = fs::read_dir(&old_media_dir) {
+            for entry in entries.flatten() {
+                let src_path = entry.path();
+                if src_path.is_file() {
+                    if let Some(fname) = src_path.file_name() {
+                        let dst_path = new_media_dir.join(fname);
+                        move_file_cross_device(&src_path, &dst_path)?;
+                        moved_media_count += 1;
+                    }
+                }
+            }
+        }
+        let _ = fs::remove_dir(&old_media_dir);
+    }
+
+    // 2. 迁移主数据文件并自动更新 JSON 中指向旧 media 目录的路径
+    let old_data_file = old_dir.join(DATA_FILE_NAME);
+    let new_data_file = target_dir.join(DATA_FILE_NAME);
+    if old_data_file.exists() {
+        let raw = fs::read_to_string(&old_data_file)
+            .map_err(|e| format!("读取旧数据文件失败: {}", e))?;
+        let old_media_str = old_media_dir.to_string_lossy().to_string();
+        let new_media_str = new_media_dir.to_string_lossy().to_string();
+
+        // JSON 中反斜杠会被转义为 \\，同时兼容正斜杠
+        let old_media_json = old_media_str.replace('\\', "\\\\");
+        let new_media_json = new_media_str.replace('\\', "\\\\");
+        let updated = raw
+            .replace(&old_media_json, &new_media_json)
+            .replace(&old_media_str.replace('\\', "/"), &new_media_str.replace('\\', "/"));
+
+        let mut f = fs::File::create(&new_data_file)
+            .map_err(|e| format!("写入新数据文件失败: {}", e))?;
+        f.write_all(updated.as_bytes())
+            .map_err(|e| format!("写入新数据内容失败: {}", e))?;
+        f.sync_all()
+            .map_err(|e| format!("刷盘新数据文件失败: {}", e))?;
+
+        let _ = fs::remove_file(&old_data_file);
+    }
+
+    // 3. 迁移备份文件
+    let old_bak_file = old_dir.join(BACKUP_FILE_NAME);
+    let new_bak_file = target_dir.join(BACKUP_FILE_NAME);
+    if old_bak_file.exists() {
+        let _ = move_file_cross_device(&old_bak_file, &new_bak_file);
+    }
+
+    // 4. 更新默认目录中的指针配置 storage-config.json
+    let base_dir = default_app_data_dir(&app)?;
+    let cfg_path = base_dir.join(STORAGE_CONFIG_NAME);
+    if target_dir == base_dir {
+        let _ = fs::remove_file(&cfg_path);
+    } else {
+        let cfg = StorageConfig {
+            data_dir: target_dir.to_string_lossy().to_string(),
+        };
+        let cfg_json =
+            serde_json::to_string_pretty(&cfg).map_err(|e| format!("序列化配置失败: {}", e))?;
+        fs::write(&cfg_path, cfg_json).map_err(|e| format!("写入存储位置配置失败: {}", e))?;
+    }
+
+    Ok(MigrateResult {
+        new_dir: target_dir.to_string_lossy().to_string(),
+        moved_media_count,
+    })
+}
+
+/// 打开当前数据存储目录
+#[tauri::command]
+fn open_storage_dir(app: tauri::AppHandle) -> Result<(), String> {
+    let dir = resolve_data_dir(&app)?;
+    let path_str = dir.to_string_lossy().to_string();
+
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer")
+            .arg(&path_str)
+            .spawn()
+            .map_err(|e| format!("打开文件夹失败: {}", e))?;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&path_str)
+            .spawn()
+            .map_err(|e| format!("打开 Finder 失败: {}", e))?;
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(&path_str)
+            .spawn()
+            .map_err(|e| format!("打开文件夹失败: {}", e))?;
+    }
+
+    Ok(())
+}
+
+/// 真正清空磁盘数据文件（供“恢复默认数据”使用）
+#[tauri::command]
+fn reset_store_data(app: tauri::AppHandle) -> Result<(), String> {
+    let dir = resolve_data_dir(&app)?;
+    for name in [DATA_FILE_NAME, BACKUP_FILE_NAME, TEMP_FILE_NAME] {
+        let p = dir.join(name);
+        if p.exists() {
+            let _ = fs::remove_file(p);
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -228,6 +464,10 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             get_data_file_path,
+            get_storage_info,
+            change_storage_dir,
+            open_storage_dir,
+            reset_store_data,
             load_store_data,
             save_store_data,
             save_pasted_media,

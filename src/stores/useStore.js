@@ -612,6 +612,33 @@ export function setFileViewMode(fileId, mode) {
   file.viewMode = mode === 'gallery' ? 'gallery' : 'list'
 }
 
+/** 更改存储文件夹迁移后，同步更新内存中指向旧 media 目录的附件路径 */
+export function remapMediaDirPrefix(oldBaseDir, newBaseDir) {
+  if (!oldBaseDir || !newBaseDir || oldBaseDir === newBaseDir) return
+  const normOld = oldBaseDir.replace(/[\\/]+$/, '')
+  const normNew = newBaseDir.replace(/[\\/]+$/, '')
+  const oldMediaWin = `${normOld}\\media`
+  const newMediaWin = `${normNew}\\media`
+  const oldMediaPosix = `${normOld.replace(/\\/g, '/')}/media`
+  const newMediaPosix = `${normNew.replace(/\\/g, '/')}/media`
+
+  for (const catId in store.files) {
+    for (const f of store.files[catId] || []) {
+      for (const b of f.blocks || []) {
+        for (const m of b.media || []) {
+          if (!m.path) continue
+          if (m.path.startsWith(oldMediaWin)) {
+            m.path = newMediaWin + m.path.slice(oldMediaWin.length)
+          } else if (m.path.startsWith(oldMediaPosix)) {
+            m.path = newMediaPosix + m.path.slice(oldMediaPosix.length)
+          }
+        }
+      }
+    }
+  }
+  store.storagePath = `${normNew}\\quill-data.json`
+}
+
 export function deleteFile(fileId) {
   const arr = store.files[store.currentCat]
   if (!arr) return

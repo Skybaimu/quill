@@ -175,3 +175,52 @@ async function drainWriteQueue() {
   }
   isWriting = false
 }
+
+export async function getStorageInfo() {
+  if (isTauriEnv()) {
+    const { invoke } = await import('@tauri-apps/api/core')
+    return await invoke('get_storage_info')
+  }
+  return {
+    dataDir: 'IndexedDB (浏览器本地存储)',
+    defaultDir: 'IndexedDB',
+    isCustom: false,
+    dataFileSize: 0,
+    mediaCount: 0,
+    mediaSize: 0
+  }
+}
+
+export async function changeStorageDir(newDir) {
+  if (!isTauriEnv()) {
+    throw new Error('仅桌面端支持更改本地存储文件夹')
+  }
+  const { invoke } = await import('@tauri-apps/api/core')
+  return await invoke('change_storage_dir', { newDir })
+}
+
+export async function openStorageDir() {
+  if (!isTauriEnv()) return
+  const { invoke } = await import('@tauri-apps/api/core')
+  await invoke('open_storage_dir')
+}
+
+export async function resetPersistedData() {
+  localStorage.removeItem(LEGACY_LS_KEY)
+  if (isTauriEnv()) {
+    const { invoke } = await import('@tauri-apps/api/core')
+    await invoke('reset_store_data')
+    return
+  }
+  try {
+    const db = await openIdb()
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readwrite')
+      tx.objectStore(IDB_STORE).delete(IDB_KEY)
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => reject(tx.error)
+    })
+  } catch (e) {
+    console.warn('[Storage] 清理 IndexedDB 失败:', e)
+  }
+}
