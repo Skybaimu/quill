@@ -9,6 +9,34 @@ import { isTauriEnv } from './storage.js'
 
 const IMAGE_EXTS = ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.svg', '.avif', '.ico']
 const VIDEO_EXTS = ['.mp4', '.webm', '.mov', '.mkv', '.m4v', '.avi']
+const MEDIA_STORAGE_MODE_KEY = 'quill-media-storage-mode'
+
+/**
+ * 媒体保存策略：
+ * - 'image-copy-video-ref' (默认): 图片复制到存储目录防丢失，视频优先引用原路径省空间
+ * - 'copy-all': 图片和视频全部复制到存储目录（最安全）
+ * - 'ref-only': 有原路径时均优先引用原路径（最省空间）
+ */
+export function getMediaStorageMode() {
+  const saved = localStorage.getItem(MEDIA_STORAGE_MODE_KEY)
+  if (saved === 'copy-all' || saved === 'ref-only' || saved === 'image-copy-video-ref') {
+    return saved
+  }
+  return 'image-copy-video-ref'
+}
+
+export function setMediaStorageMode(mode) {
+  if (mode === 'copy-all' || mode === 'ref-only' || mode === 'image-copy-video-ref') {
+    localStorage.setItem(MEDIA_STORAGE_MODE_KEY, mode)
+  }
+}
+
+function shouldCopyByMode(type) {
+  const mode = getMediaStorageMode()
+  if (mode === 'copy-all') return true
+  if (mode === 'image-copy-video-ref') return type === 'image'
+  return false
+}
 
 function genMediaId() {
   return 'm' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7)
@@ -78,7 +106,12 @@ export async function ingestHtmlMediaFiles(fileList, tauriDroppedPaths = []) {
         if (matched) absPath = matched
       }
 
-      // 2. 若无本地路径（如剪贴板粘贴截图），落盘到应用数据目录 media/ 下
+      // 2. 若拿到了原始路径且当前策略要求复制，直接由 Rust 复制到存储目录 media/
+      if (absPath && shouldCopyByMode(type)) {
+        absPath = await invoke('copy_media_to_storage', { sourcePath: absPath })
+      }
+
+      // 3. 若无本地路径（如剪贴板粘贴截图），落盘到应用数据目录 media/ 下
       if (!absPath) {
         const buf = await file.arrayBuffer()
         const bytes = Array.from(new Uint8Array(buf))
@@ -128,20 +161,24 @@ export async function pickLocalMediaFiles() {
     })
     if (!selected) return []
     const paths = Array.isArray(selected) ? selected : [selected]
-    return paths
-      .map((p) => {
-        const name = getFileNameFromPath(p)
-        const type = getMediaTypeByName(name)
-        if (!type) return null
-        return {
-          id: genMediaId(),
-          type,
-          name,
-          path: p,
-          addedAt: Date.now()
-        }
+    const items = []
+    for (const p of paths) {
+      const name = getFileNameFromPath(p)
+      const type = getMediaTypeByName(name)
+      if (!type) continue
+      let finalPath = p
+      if (shouldCopyByMode(type)) {
+        finalPath = await invoke('copy_media_to_storage', { sourcePath: p })
+      }
+      items.push({
+        id: genMediaId(),
+        type,
+        name: getFileNameFromPath(finalPath) || name,
+        path: finalPath,
+        addedAt: Date.now()
       })
-      .filter(Boolean)
+    }
+    return items
   }
 
   // 浏览器端降级

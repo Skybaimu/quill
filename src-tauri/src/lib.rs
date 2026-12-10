@@ -374,6 +374,46 @@ fn save_pasted_media(
     Ok(target_path.to_string_lossy().to_string())
 }
 
+/// 将指定本地媒体文件复制到应用存储目录的 media 子目录（零前端内存拷贝，支持大视频）
+#[tauri::command]
+fn copy_media_to_storage(app: tauri::AppHandle, source_path: String) -> Result<String, String> {
+    let src = Path::new(&source_path);
+    if !src.exists() || !src.is_file() {
+        return Err(format!("源文件不存在: {}", source_path));
+    }
+
+    let media_dir = resolve_data_dir(&app)?.join("media");
+    fs::create_dir_all(&media_dir).map_err(|e| format!("无法创建媒体目录: {}", e))?;
+
+    // 若文件已经在当前 media 目录内，直接返回避免重复复制
+    if let (Ok(canon_src), Ok(canon_dir)) = (fs::canonicalize(src), fs::canonicalize(&media_dir)) {
+        if canon_src.starts_with(&canon_dir) {
+            return Ok(source_path);
+        }
+    }
+
+    let orig_name = src
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "media.bin".to_string());
+    let safe_name: String = orig_name
+        .chars()
+        .map(|c| match c {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            _ => c,
+        })
+        .collect();
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let target_path = media_dir.join(format!("{}_{}", ts, safe_name));
+
+    fs::copy(src, &target_path).map_err(|e| format!("复制媒体文件失败: {}", e))?;
+    Ok(target_path.to_string_lossy().to_string())
+}
+
 /// 在系统文件管理器中定位并选中指定文件
 #[tauri::command]
 fn reveal_in_folder(path: String) -> Result<(), String> {
@@ -471,6 +511,7 @@ pub fn run() {
             load_store_data,
             save_store_data,
             save_pasted_media,
+            copy_media_to_storage,
             reveal_in_folder,
             open_media_external,
             force_exit_app

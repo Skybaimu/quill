@@ -135,8 +135,39 @@
                   </button>
                 </div>
                 <p class="sd-hint">
-                  直接拖入/选择的本地图片视频会优先引用原路径（不重复占空间）；剪贴板粘贴的截图与笔记数据保存在此目录。更改文件夹后会自动将旧数据与媒体剪切过去。
+                  笔记数据与内置媒体保存在此目录；更改文件夹后会自动将旧数据与媒体剪切迁移过去。
                 </p>
+              </div>
+
+              <div class="sd-group">
+                <div class="sd-label">图片 / 视频导入方式</div>
+                <div class="uc-btn-group">
+                  <button
+                    type="button"
+                    class="uc-toggle-btn"
+                    :class="{ active: mediaStorageMode === 'image-copy-video-ref' }"
+                    @click="changeMediaMode('image-copy-video-ref')"
+                  >
+                    图复制 · 视频引用
+                  </button>
+                  <button
+                    type="button"
+                    class="uc-toggle-btn"
+                    :class="{ active: mediaStorageMode === 'copy-all' }"
+                    @click="changeMediaMode('copy-all')"
+                  >
+                    全部复制
+                  </button>
+                  <button
+                    type="button"
+                    class="uc-toggle-btn"
+                    :class="{ active: mediaStorageMode === 'ref-only' }"
+                    @click="changeMediaMode('ref-only')"
+                  >
+                    优先引用原路径
+                  </button>
+                </div>
+                <p class="sd-hint">{{ mediaModeHint }}</p>
               </div>
 
               <div class="sd-group">
@@ -240,6 +271,7 @@ import {
   openStorageDir,
   resetPersistedData
 } from '../utils/storage.js'
+import { getMediaStorageMode, setMediaStorageMode } from '../utils/media.js'
 
 const appVersion = pkg.version
 const isDesktop = isTauriEnv()
@@ -271,6 +303,23 @@ const fontSize = ref(localStorage.getItem('quill-fontsize') || 'medium')
 const theme = ref(localStorage.getItem('quill-theme') || 'light')
 const autoLockValue = ref(Number(localStorage.getItem('quill-autolock-val')) || 4)
 const autoLockUnit = ref(localStorage.getItem('quill-autolock-unit') || 'hour')
+const mediaStorageMode = ref(getMediaStorageMode())
+
+const mediaModeHint = computed(() => {
+  if (mediaStorageMode.value === 'copy-all') {
+    return '全部复制（最安全）：图片和视频都会复制一份到笔记存储目录，原文件删除或微信清缓存也不会丢失。'
+  }
+  if (mediaStorageMode.value === 'ref-only') {
+    return '优先引用（最省空间）：有原路径的图片和视频都直接引用原地址；仅拿不到路径的截图会自动复制到存储目录。'
+  }
+  return '推荐默认：图片自动复制一份到存储目录（防微信清缓存/删原图丢失）；大视频优先引用原路径省空间（拿不到路径时自动复制）。'
+})
+
+function changeMediaMode(mode) {
+  mediaStorageMode.value = mode
+  setMediaStorageMode(mode)
+  showToast('已更新媒体导入策略')
+}
 
 const currentTabLabel = computed(() => tabs.find((t) => t.key === activeTab.value)?.label || '设置')
 
